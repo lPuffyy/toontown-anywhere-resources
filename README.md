@@ -28,6 +28,9 @@ python -I build_restoration_pack.py <restoration jpg folder> <output folder> [<u
 
 Native desktop clients (not browsers) can mount an optional texture-only `hd_restoration.zip`
 overlay on top of `resources/` via Panda3D's VirtualFileSystem when the machine has enough RAM.
+Download the prebuilt pack from the [`hd-restoration-v1` release](https://github.com/lPuffyy/toontown-anywhere-resources/releases/tag/hd-restoration-v1)
+and place it in `resources/` (or pass `--hd-pack <path>`). It is hosted as a release asset rather
+than tracked in git/LFS so browser builds and nightly updates do not need Git LFS.
 The overlay uses `ZIP_DEFLATED` for `.jpg` and `ZIP_STORED` for `_a.rgb` alpha masks (so Panda3D's
 SGI reader can seek inside them), never touches models/sounds/DNA, and skips contributor additions
 and post-restoration custom art (Gag Shop signs, Pick a Toon sky, chat button sheets).
