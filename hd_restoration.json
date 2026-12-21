@@ -1,0 +1,12 @@
+{
+  "base_rev": "HEAD",
+  "decoded_mb_base": 830.6,
+  "decoded_mb_hd": 6636.8,
+  "file": "hd_restoration.zip",
+  "files": 1618,
+  "max_dim": 0,
+  "sha256": "473d32f5c3975b351fd13b7adbf20637565d3bcb7ae59b4daecef33eee26669b",
+  "size": 176857978,
+  "source": "jpg",
+  "textures": 1207
+}

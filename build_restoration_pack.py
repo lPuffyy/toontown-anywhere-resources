@@ -23,6 +23,7 @@ A source that is smaller than ours is never scaled up; ours is kept.
 Run it from the repository folder. Packs are written ZIP_STORED with the same file lists, order and
 file dates as main.
 """
+import argparse
 import hashlib
 import io
 import json
@@ -38,7 +39,8 @@ from PIL import Image, ImageChops, ImageStat
 
 OT_REV = "8d88e9c"      # the first commit: Open Toontown's own resources
 GREMZY_REV = "f94fb65"  # holds Gremzy's remastered chat button sheets
-BASE_REV = "f269620"  # main before the restoration set (Open Toontown plus the contributor additions)
+BASE_REV = "f269620"    # main before the restoration set (Open Toontown plus the contributor additions)
+RESTORATION_REV = "9a6b9055"  # last automated restoration build before post-restoration custom art
 SHARP_SCALE = 2          # most chat button / tree pictures are kept at twice our size ...
 SHARP_SMALL_SCALE = 4    # ... the small ones (128 px or less on the long side) at four times
 SHARP_CAP = 512
@@ -64,6 +66,16 @@ CHAT_ZIP_FILES = {
     "phase_3.5/maps/gamegui_palette_4alla_3.jpg",
     "phase_3.5/maps/gamegui_palette_4alla_3_a.rgb",
 }
+
+CUSTOM_ART = {
+    "phase_3.5/maps/GS_sign.jpg",
+    "phase_3.5/maps/GS_sign_a.rgb",
+    "phase_8/maps/GS_signBIG_BR.jpg",
+    "phase_8/maps/GS_signBIG_BR_a.rgb",
+    "phase_3/maps/pat_sky_backdrop.jpg",
+}
+
+PROTECTED_FILES = CHAT | CHAT_ZIP_FILES | CUSTOM_ART
 
 
 def git_zip(rev, name):
@@ -306,5 +318,331 @@ def main(src_dir, out_dir, chat_zip=None):
     json.dump({"stats": stats, "skipped": skipped}, open(os.path.join(out_dir, "build_report.json"), "w"))
 
 
+def _try_git_zip(rev, name):
+    try:
+        return git_zip(rev, name)
+    except subprocess.CalledProcessError:
+        return None
+
+
+def _is_protected_or_custom(n, ot_z, base_z, rest_z, cur_z, ot_names, base_names, rest_names):
+    """Return (is_protected, reason) for a texture path."""
+    if n in PROTECTED_FILES:
+        return True, "protected custom art"
+    if n not in ot_names:
+        return True, "not in Open Toontown"
+    if n in base_names and hashlib.md5(base_z.read(n)).digest() != hashlib.md5(ot_z.read(n)).digest():
+        return True, "edited by a contributor"
+    if rest_z is not None and n in rest_names and hashlib.md5(cur_z.read(n)).digest() != hashlib.md5(rest_z.read(n)).digest():
+        return True, "edited after restoration build"
+    return False, None
+
+
+def _target_hd_size(ssz, cur_sz, max_dim=0):
+    """Return upgraded (w, h) if source beats cur_sz (respecting max_dim), else None."""
+    tsz = ssz
+    if max_dim and max_dim > 0 and max(ssz) > max_dim:
+        scale = float(max_dim) / float(max(ssz))
+        tsz = (
+            max(cur_sz[0], int(round(ssz[0] * scale))),
+            max(cur_sz[1], int(round(ssz[1] * scale))),
+        )
+    if tsz[0] > cur_sz[0] or tsz[1] > cur_sz[1]:
+        return tsz
+    return None
+
+
+def build_hd_overlay(out_zip, src_dir=None, from_rev=None, base_rev="HEAD", max_dim=0, manifest_path=None):
+    """Build a texture-only HD overlay zip for native clients (jpg deflated, rgb stored).
+
+    Exactly one of src_dir (external Toontown Texture Restoration jpg/ folder) or
+    from_rev (git commit in this repository, e.g. 1188059d) must be provided.
+    """
+    if bool(src_dir) == bool(from_rev):
+        raise ValueError("Specify exactly one of src_dir or from_rev")
+
+    out_parent = os.path.dirname(os.path.abspath(out_zip))
+    if out_parent:
+        os.makedirs(out_parent, exist_ok=True)
+
+    packs = sorted(f for f in os.listdir(".") if f.endswith(".zip"))
+    sharp = sharp_textures() | toon_and_hud_textures()
+    skipped = Counter()
+    entries = []  # list of (arcname, date_time, external_attr, bytes)
+    upgraded_textures = 0
+    mem_before = mem_after = 0.0
+
+    for pack in packs:
+        cur = git_zip(base_rev, pack)
+        ot = git_zip(OT_REV, pack)
+        base = git_zip(BASE_REV, pack)
+        rest = _try_git_zip(RESTORATION_REV, pack)
+        src_z = git_zip(from_rev, pack) if from_rev else None
+
+        cur_names = set(cur.namelist())
+        ot_names = set(ot.namelist())
+        base_names = set(base.namelist())
+        rest_names = set(rest.namelist()) if rest is not None else set()
+        src_names = set(src_z.namelist()) if src_z is not None else set()
+        pack_added = 0
+
+        for info in cur.infolist():
+            n = info.filename
+            low = n.lower()
+            if not low.endswith((".jpg", ".png")):
+                continue
+            try:
+                cur_raw = cur.read(n)
+                cur_sz = Image.open(io.BytesIO(cur_raw)).size
+            except Exception:
+                skipped["unreadable base image"] += 1
+                continue
+            mem_before += decoded_mb(cur_sz)
+            final_sz = cur_sz
+
+            if not low.endswith(".jpg"):
+                mem_after += decoded_mb(final_sz)
+                continue
+
+            is_prot, why = _is_protected_or_custom(n, ot, base, rest, cur, ot_names, base_names, rest_names)
+            if is_prot:
+                skipped[why] += 1
+                mem_after += decoded_mb(final_sz)
+                continue
+
+            if from_rev:
+                if n not in src_names:
+                    skipped["missing in source rev"] += 1
+                    mem_after += decoded_mb(final_sz)
+                    continue
+                s_raw = src_z.read(n)
+            else:
+                sp = os.path.join(src_dir, n)
+                if not os.path.exists(sp):
+                    skipped["no restoration file"] += 1
+                    mem_after += decoded_mb(final_sz)
+                    continue
+                with open(sp, "rb") as f:
+                    s_raw = f.read()
+
+            try:
+                s_img_raw = Image.open(io.BytesIO(s_raw))
+                s_img_raw.load()
+                s_img = s_img_raw.convert("RGB")
+                ssz = s_img.size
+            except Exception:
+                skipped["unreadable"] += 1
+                mem_after += decoded_mb(final_sz)
+                continue
+
+            an = n[:-4] + "_a.rgb"
+            has_a = an in cur_names and an in ot_names
+            if has_a and an in PROTECTED_FILES:
+                skipped["protected custom art"] += 1
+                mem_after += decoded_mb(final_sz)
+                continue
+
+            a_raw = None
+            s_alpha_raw = None
+            s_alpha = None
+            if has_a:
+                if from_rev:
+                    if an not in src_names:
+                        skipped["alpha mask missing in source"] += 1
+                        mem_after += decoded_mb(final_sz)
+                        continue
+                    a_raw = src_z.read(an)
+                else:
+                    ap = os.path.join(src_dir, an)
+                    if not os.path.exists(ap):
+                        skipped["alpha mask missing in restoration"] += 1
+                        mem_after += decoded_mb(final_sz)
+                        continue
+                    with open(ap, "rb") as f:
+                        a_raw = f.read()
+                try:
+                    s_alpha_raw = Image.open(io.BytesIO(a_raw))
+                    s_alpha_raw.load()
+                    s_alpha = s_alpha_raw.convert("L")
+                except Exception:
+                    skipped["alpha unreadable"] += 1
+                    mem_after += decoded_mb(final_sz)
+                    continue
+                if s_alpha.size != ssz:
+                    skipped["alpha size differs"] += 1
+                    mem_after += decoded_mb(final_sz)
+                    continue
+
+            if src_dir:
+                try:
+                    o_img = Image.open(io.BytesIO(ot.read(n))).convert("RGB")
+                except Exception:
+                    skipped["unreadable OT image"] += 1
+                    mem_after += decoded_mb(final_sz)
+                    continue
+                osz = o_img.size
+                if ssz[0] < osz[0] or ssz[1] < osz[1]:
+                    skipped["restoration is smaller, kept ours"] += 1
+                    mem_after += decoded_mb(final_sz)
+                    continue
+                if (abs(ssz[0] / ssz[1] - osz[0] / osz[1]) > RATIO_TOL * osz[0] / osz[1]
+                        and os.path.basename(n).lower() not in sharp):
+                    skipped["different proportions"] += 1
+                    mem_after += decoded_mb(final_sz)
+                    continue
+                o_cmp = o_img
+                s_small = s_img.resize(osz, Image.LANCZOS)
+                s_cmp = s_small
+                o_alpha = None
+                if has_a:
+                    try:
+                        o_alpha = Image.open(io.BytesIO(ot.read(an))).convert("L")
+                    except Exception:
+                        skipped["alpha unreadable"] += 1
+                        mem_after += decoded_mb(final_sz)
+                        continue
+                    if o_alpha.size != osz:
+                        skipped["alpha size differs"] += 1
+                        mem_after += decoded_mb(final_sz)
+                        continue
+                    grey = Image.new("RGB", osz, (128, 128, 128))
+                    o_cmp = Image.composite(o_img, grey, o_alpha)
+                    s_cmp = Image.composite(s_small, grey, s_alpha.resize(osz, Image.LANCZOS))
+                diff = ImageChops.difference(o_cmp, s_cmp)
+                mad = sum(ImageStat.Stat(diff).mean) / 3
+                bw, bh = max(1, osz[0] // 16), max(1, osz[1] // 16)
+                blk = max(diff.convert("L").resize((bw, bh), Image.BOX).getdata())
+                tree_redrawn = False
+                if (mad > MAD_MAX or blk > BLOCK_MAX) and has_a and os.path.basename(n).lower() in sharp and "tree" in os.path.basename(n).lower():
+                    a_diff = ImageChops.difference(o_alpha, s_alpha.resize(osz, Image.LANCZOS))
+                    tree_redrawn = ImageStat.Stat(a_diff).mean[0] <= MAD_MAX
+                if mad > MAD_MAX and not tree_redrawn:
+                    skipped["layout differs"] += 1
+                    mem_after += decoded_mb(final_sz)
+                    continue
+                if blk > BLOCK_MAX and not tree_redrawn:
+                    skipped["a tile differs (extra art)"] += 1
+                    mem_after += decoded_mb(final_sz)
+                    continue
+
+            tsz = _target_hd_size(ssz, cur_sz, max_dim=max_dim)
+            if tsz is None:
+                skipped["already at or above source size"] += 1
+                mem_after += decoded_mb(final_sz)
+                continue
+
+            if tsz == ssz and s_img_raw.mode == "RGB" and s_img_raw.format == "JPEG":
+                out_jpg = s_raw
+            else:
+                out_img = s_img.resize(tsz, Image.LANCZOS) if tsz != ssz else s_img
+                out_jpg = jpg_bytes(out_img)
+
+            entries.append((n, info.date_time, info.external_attr, out_jpg))
+            pack_added += 1
+            upgraded_textures += 1
+            final_sz = tsz
+
+            if has_a:
+                if tsz == s_alpha.size and s_alpha_raw.mode == "L" and s_alpha_raw.format == "SGI":
+                    out_alpha = a_raw
+                else:
+                    out_a_img = s_alpha.resize(tsz, Image.LANCZOS) if tsz != s_alpha.size else s_alpha
+                    out_alpha = rgb_bytes(out_a_img)
+                a_info = cur.getinfo(an)
+                entries.append((an, a_info.date_time, a_info.external_attr, out_alpha))
+                pack_added += 1
+
+            mem_after += decoded_mb(final_sz)
+
+        print("scanned %-14s (%d overlay files)" % (pack, pack_added))
+
+    with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6, allowZip64=True) as z:
+        for arcname, date_time, external_attr, data in entries:
+            # Panda3D's SGI reader seeks inside uncompressed .rgb alpha masks, which fails
+            # on non-seekable ZIP_DEFLATED streams inside VirtualFileMountZip.
+            ctype = zipfile.ZIP_STORED if arcname.lower().endswith(".rgb") else zipfile.ZIP_DEFLATED
+            zi = zipfile.ZipInfo(arcname, date_time)
+            zi.compress_type = ctype
+            zi.external_attr = external_attr
+            if ctype == zipfile.ZIP_DEFLATED:
+                z.writestr(zi, data, compress_type=ctype, compresslevel=6)
+            else:
+                z.writestr(zi, data, compress_type=ctype)
+
+    with zipfile.ZipFile(out_zip) as chk:
+        assert chk.testzip() is None, "corrupt output zip: " + out_zip
+
+    zip_size = os.path.getsize(out_zip)
+    print()
+    print("wrote %s (%.1f MB, jpg deflated / rgb stored)" % (out_zip, zip_size / 1e6))
+    print("textures upgraded: %d (%d files written)" % (upgraded_textures, len(entries)))
+    print("decoded texture memory (RGBA + mips): %.0f MB -> %.0f MB" % (mem_before, mem_after))
+    print("skipped, by reason:")
+    for k, v in skipped.most_common():
+        print("  %-46s %d" % (k, v))
+
+    if manifest_path:
+        sha = hashlib.sha256()
+        with open(out_zip, "rb") as f:
+            while True:
+                chunk = f.read(1024 * 1024)
+                if not chunk:
+                    break
+                sha.update(chunk)
+        manifest = {
+            "file": os.path.basename(out_zip),
+            "size": zip_size,
+            "sha256": sha.hexdigest(),
+            "textures": upgraded_textures,
+            "files": len(entries),
+            "base_rev": base_rev,
+            "source": from_rev if from_rev else os.path.basename(os.path.abspath(src_dir)),
+            "max_dim": max_dim,
+            "decoded_mb_base": round(mem_before, 1),
+            "decoded_mb_hd": round(mem_after, 1),
+        }
+        m_parent = os.path.dirname(os.path.abspath(manifest_path))
+        if m_parent:
+            os.makedirs(m_parent, exist_ok=True)
+        with open(manifest_path, "w", encoding="utf-8") as f:
+            json.dump(manifest, f, indent=2, sort_keys=True)
+        print("wrote manifest %s" % manifest_path)
+
+
 if __name__ == "__main__":
-    main(sys.argv[1], sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else None)
+    _FLAGS = ("--hd-overlay", "--from-rev", "--base-rev", "--max-dim", "--manifest", "-h", "--help")
+    if any(arg == flag or arg.startswith(flag + "=") for arg in sys.argv[1:] for flag in _FLAGS):
+        parser = argparse.ArgumentParser(
+            description="Build Toontown Texture Restoration packs or a native HD overlay zip."
+        )
+        parser.add_argument("--hd-overlay", default="", help="Write a texture-only HD overlay zip here")
+        parser.add_argument("--from-rev", default="", help="Extract HD textures from a git commit (e.g. 1188059d)")
+        parser.add_argument("--base-rev", default="HEAD", help="Base git commit to compare against (default: HEAD)")
+        parser.add_argument("--max-dim", type=int, default=0, help="Optional max edge size for HD textures (0 = uncapped)")
+        parser.add_argument("--manifest", default="", help="Optional path to write a JSON manifest for the HD overlay")
+        parser.add_argument("positional", nargs="*", help="<src_dir> for --hd-overlay, or legacy <src_dir> <out_dir> [chat_zip]")
+        args = parser.parse_args()
+        if args.hd_overlay:
+            src_dir = None
+            from_rev = args.from_rev or None
+            if from_rev:
+                if args.positional:
+                    parser.error("Do not pass <src_dir> together with --from-rev")
+            else:
+                if len(args.positional) != 1:
+                    parser.error("--hd-overlay without --from-rev requires exactly one <restoration jpg folder>")
+                src_dir = args.positional[0]
+            build_hd_overlay(
+                out_zip=args.hd_overlay,
+                src_dir=src_dir,
+                from_rev=from_rev,
+                base_rev=args.base_rev,
+                max_dim=args.max_dim,
+                manifest_path=args.manifest or None,
+            )
+        else:
+            if len(args.positional) not in (2, 3):
+                parser.error("Legacy pack build requires <src_dir> <out_dir> [chat_zip]")
+            main(args.positional[0], args.positional[1], args.positional[2] if len(args.positional) > 2 else None)
+    else:
+        main(sys.argv[1], sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else None)

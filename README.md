@@ -24,6 +24,26 @@ Built by `build_restoration_pack.py`:
 python -I build_restoration_pack.py <restoration jpg folder> <output folder> [<upscaled-4x zip>]
 ```
 
+## Native HD overlay pack
+
+Native desktop clients (not browsers) can mount an optional texture-only `hd_restoration.zip`
+overlay on top of `resources/` via Panda3D's VirtualFileSystem when the machine has enough RAM.
+The overlay uses `ZIP_DEFLATED` for `.jpg` and `ZIP_STORED` for `_a.rgb` alpha masks (so Panda3D's
+SGI reader can seek inside them), never touches models/sounds/DNA, and skips contributor additions
+and post-restoration custom art (Gag Shop signs, Pick a Toon sky, chat button sheets).
+
+Build from the full Toontown Texture Restoration `jpg/` folder:
+
+```
+python -I build_restoration_pack.py --hd-overlay hd_restoration.zip --manifest hd_restoration.json <restoration jpg folder>
+```
+
+Or extract the 5x subset already in git history (`1188059d`) without the external folder:
+
+```
+python -I build_restoration_pack.py --hd-overlay hd_restoration.zip --from-rev 1188059d --manifest hd_restoration.json
+```
+
 ## Credits
 
 - **Toontown Texture Restoration**: the source of the upgraded textures.
