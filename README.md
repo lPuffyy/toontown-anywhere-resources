@@ -51,7 +51,7 @@ python -I build_restoration_pack.py --hd-overlay hd_restoration.zip --from-rev 1
 
 - **Toontown Texture Restoration**: the source of the upgraded textures.
 - **Gremzy**: the remastered chat sheets.
-- Contributors: Darth (Lawbot Field Offices), MissPickles (phase_4 update), MildMikeX (holiday cosmetics and Holly Jolly Games assets), DaddyDino (cog suit outfits and Senior VP accessories).
+- Contributors: Darth (Lawbot Field Offices), MissPickles (phase_4 update), MildMikeX (holiday cosmetics and Holly Jolly Games assets), DaddyDino (cog suit outfits and Senior VP accessories), Baby Girl (Valentine's Day clothing, accessories and furnishings).
 
 ## Earlier sets
 
